@@ -90,6 +90,18 @@
 // cudaSetDevice only when the calling thread's device differs: under MCDM, setting the current device costs a call
 // into the Windows kernel (a driver escape) in the engine's state even when the device is already current - ~10 ms of
 // each step's capture with DS4_GRAPH - while cudaGetDevice stays in user mode
+// DS4_SAMPLE=1: the serve thread sampled while on (its decode rounds), reported apart from the device threads
+void ds4_sampler_serve(bool on) {
+#ifdef _WIN32
+    if (!ds4_sampler::on()) return;
+    const int i = ds4_sampler::self_slot();
+    if (i < 0) return;
+    ds4_sampler::serve_slot.store(i);
+    ds4_sampler::slots[i].active.store(on ? 1 : 0, std::memory_order_release);
+#else
+    (void) on;
+#endif
+}
 static inline cudaError_t ds4_set_device(int dev) {
     int cur = -1;
     if (cudaGetDevice(&cur) == cudaSuccess && cur == dev) return cudaSuccess;
@@ -22743,6 +22755,11 @@ struct Model::Impl {
                                                 //  copies - repeats, and an exec of another shape cannot be updated)
         bool capturing = false;
         std::vector<unsigned> idle_defer;   // (idle_win's stores: after the graph's launch, which records idle_ev)
+        // DS4_GRAPH_CHUNK=K (default 6; 0: one graph a step): the step captured and launched K layers at a time, so
+        // the GPU runs the first layers while the host still records the rest (seg: this step's segment; layers: the layers recorded into it so far)
+        int seg = 0, seg_layers = 0;
+        bool chunk_off = false, restart = false;
+        double seg_host_us = 0;   // (this step's update / instantiate / launch time, taken out of the body's)
         long long launches = 0, updates = 0, builds = 0, fails = 0;
         // DS4_GRAPH_TIME=1: per-step host and GPU times, averaged over 256 steps
         cudaEvent_t t_ev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
@@ -22751,7 +22768,22 @@ struct Model::Impl {
         long long t_n = 0, t_gpu_n = 0, t_inst_n = 0;
         double t_body_us = 0, t_upd_us = 0, t_inst_us = 0, t_launch_us = 0, t_gpu_ms = 0, t_fwd_us = 0;
         double t_ucpu_us = 0, t_kcpu_us = 0, t_nodes = 0;
+        double t_interval_us = 0;   // (from one step's start to the next one's)
+        long long t_interval_n = 0;
+        std::chrono::steady_clock::time_point t_last{};
     };
+    // a step began on this device: the time since the one before (gaps over 1 s - idle - not counted)
+    static void gtime_step(DevGraph& dg) {
+        const auto now = std::chrono::steady_clock::now();
+        if (dg.t_last.time_since_epoch().count() != 0) {
+            const double us = std::chrono::duration<double, std::micro>(now - dg.t_last).count();
+            if (us < 1e6) {
+                dg.t_interval_us += us;
+                ++dg.t_interval_n;
+            }
+        }
+        dg.t_last = now;
+    }
     // this thread's user and kernel CPU time in us (Windows: GetThreadTimes, ~15.6 ms ticks, unbiased over 256 steps)
     static void thread_cpu_us(double& user, double& kern) {
 #ifdef _WIN32
@@ -22815,13 +22847,16 @@ struct Model::Impl {
             std::fprintf(stderr,
                          "ds4: DS4_GRAPH_TIME: CUDA%d %s per step: host body %.0f us, update %.0f us, launch %.0f us, "
                          "instantiate %.0f us x%lld, gpu %.2f ms (%lld), forward_par wall %.2f ms; body cpu user %.0f us "
-                         "kernel %.0f us, %.0f nodes\n",
+                         "kernel %.0f us, %.0f nodes; step interval %.2f ms\n",
                          dev_id, graph ? "graph" : "launches", dg.t_body_us / n, dg.t_upd_us / n, dg.t_launch_us / n,
                          dg.t_inst_n ? dg.t_inst_us / (double) dg.t_inst_n : 0.0, dg.t_inst_n,
                          dg.t_gpu_n ? dg.t_gpu_ms / (double) dg.t_gpu_n : 0.0, dg.t_gpu_n, dg.t_fwd_us / n / 1000.0,
-                         dg.t_ucpu_us / n, dg.t_kcpu_us / n, dg.t_nodes / n);
+                         dg.t_ucpu_us / n, dg.t_kcpu_us / n, dg.t_nodes / n,
+                         dg.t_interval_n ? dg.t_interval_us / (double) dg.t_interval_n / 1000.0 : 0.0);
             dg.t_body_us = dg.t_upd_us = dg.t_inst_us = dg.t_launch_us = dg.t_gpu_ms = dg.t_fwd_us = 0;
             dg.t_ucpu_us = dg.t_kcpu_us = dg.t_nodes = 0;
+            dg.t_interval_us = 0;
+            dg.t_interval_n = 0;
             dg.t_gpu_n = dg.t_inst_n = 0;
         }
     }
@@ -22844,12 +22879,124 @@ struct Model::Impl {
         idle_win[(size_t) di].store(win, std::memory_order_release);
         return true;
     }
+    static int graph_chunk() {
+        static const int k = [] {
+            const char* v = ds4_env("DS4_GRAPH_CHUNK");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 6;   // (6 layers: the best of 1-16 on 2 x PRO 6000, MCDM)
+        }();
+        return k;
+    }
+    // the segment captured so far on device di: ended, made executable (updated in place where its shape - segment and
+    // node count - was seen before), launched and submitted; then (more) a new capture for the rest of the step.
+    // false: err set; dg.restart: nothing launched yet this step, the caller runs the step again as launches
+    bool seg_flush(int di, bool more, bool body_ok, std::string& err) {
+        Dev& d = devs[(size_t) di];
+        DevGraph& dg = dgraph[(size_t) di];
+        const bool gt = graph_time_on();
+        dg.capturing = false;
+        cudaGraph_t gr = nullptr;
+        cudaError_t ce = cudaStreamEndCapture(d.st, &gr);
+        if (!body_ok || ce != cudaSuccess || gr == nullptr) {
+            if (gr != nullptr) cudaGraphDestroy(gr);
+            (void) cudaGetLastError();
+            ++dg.fails;
+            if (dg.seg == 0) {
+                std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d capture failed (%s%s%s): the step as launches\n", d.id,
+                             cudaGetErrorString(ce), body_ok ? "" : "; ", body_ok ? "" : err.c_str());
+                err.clear();
+                dg.restart = true;
+                return false;
+            }
+            dg.chunk_off = true;
+            if (body_ok)
+                err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " segment " + std::to_string(dg.seg) +
+                      " capture: " + cudaGetErrorString(ce) + " (chunked capture now off on this GPU)";
+            std::fprintf(stderr, "ds4: %s\n", err.c_str());
+            return false;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        size_t nn = 0;
+        cudaGraphGetNodes(gr, nullptr, &nn);
+        if (gt) dg.t_nodes += (double) nn;
+        cudaGraphExec_t& ex = dg.ex[((size_t) dg.seg << 32) | nn];
+        bool fresh = ex == nullptr;
+        if (!fresh) {
+            cudaGraphExecUpdateResultInfo info{};
+            if (cudaGraphExecUpdate(ex, gr, &info) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaGraphExecDestroy(ex);
+                ex = nullptr;
+                fresh = true;
+            } else ++dg.updates;
+        }
+        if (gt && !fresh) dg.t_upd_us += us_since(t0);
+        if (fresh) {
+            const auto ti = std::chrono::steady_clock::now();
+            ce = cudaGraphInstantiate(&ex, gr, 0);
+            if (ce != cudaSuccess) {
+                cudaGraphDestroy(gr);
+                ex = nullptr;
+                ++dg.fails;
+                (void) cudaGetLastError();
+                if (dg.seg == 0) {
+                    std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d instantiate: %s: the step as launches\n", d.id,
+                                 cudaGetErrorString(ce));
+                    dg.restart = true;
+                    return false;
+                }
+                dg.chunk_off = true;
+                err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " segment " + std::to_string(dg.seg) +
+                      " instantiate: " + cudaGetErrorString(ce) + " (chunked capture now off on this GPU)";
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                return false;
+            }
+            ++dg.builds;
+            if (gt) {
+                dg.t_inst_us += us_since(ti);
+                ++dg.t_inst_n;
+            }
+        }
+        cudaGraphDestroy(gr);
+        if (gt && dg.seg == 0) gtime_begin(dg, d.st);
+        const auto tl = std::chrono::steady_clock::now();
+        ce = cudaGraphLaunch(ex, d.st);
+        if (ce != cudaSuccess) {
+            err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " launch: " + cudaGetErrorString(ce);
+            return false;
+        }
+        win_submit(d.st);   // (the peers spin on its flags: on Windows the graph must not sit in the queue)
+        if (gt) dg.t_launch_us += us_since(tl);
+        for (unsigned w : dg.idle_defer) idle_win[(size_t) di].store(w, std::memory_order_release);
+        dg.idle_defer.clear();
+        dg.seg_host_us += us_since(t0);
+        ++dg.seg;
+        dg.seg_layers = 0;
+        if (!more) return true;
+        ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {   // (the rest of the step as launches)
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d begin capture (segment %d): %s: the rest as launches\n", d.id,
+                         dg.seg, cudaGetErrorString(ce));
+            return true;
+        }
+        dg.capturing = true;
+        return true;
+    }
+    // a layer recorded into device di's step: past DS4_GRAPH_CHUNK of them, the segment goes to the GPU now
+    bool graph_cut(int di, std::string& err) {
+        if (dgraph.empty()) return true;
+        DevGraph& dg = dgraph[(size_t) di];
+        const int k = graph_chunk();
+        if (!dg.capturing || k <= 0 || dg.chunk_off || ++dg.seg_layers < k) return true;
+        return seg_flush(di, true, true, err);
+    }
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         if (!graph_on() || wp.nrow == 0 || prof_window || prof_chunk || dump_l != nullptr) {
             if (!graph_time_on() || wp.nrow == 0 || dgraph.empty()) return run_dev_body(di, p0, T, wp, err);
             Dev& td = devs[(size_t) di];
             ds4_set_device(td.id);
             DevGraph& tg = dgraph[(size_t) di];
+            gtime_step(tg);
             gtime_begin(tg, td.st);
             const CpuSpan cs;
             const auto t0 = std::chrono::steady_clock::now();
@@ -22865,6 +23012,11 @@ struct Model::Impl {
         DevGraph& dg = dgraph[(size_t) di];
         if (dg.fails >= 3) return run_dev_body(di, p0, T, wp, err);   // (capture keeps failing: launches as before)
         dg.idle_defer.clear();
+        if (gt) gtime_step(dg);
+        dg.seg = 0;
+        dg.seg_layers = 0;
+        dg.restart = false;
+        dg.seg_host_us = 0;
         const auto ar_seq0 = d.ar_seq;   // (a failed capture: the step again as launches, with the same sequence numbers)
         const auto head_seq0 = d.head_seq;
         const CpuSpan cs;
@@ -22876,81 +23028,31 @@ struct Model::Impl {
             return run_dev_body(di, p0, T, wp, err);
         }
         dg.capturing = true;
-        const bool ok = run_dev_body(di, p0, T, wp, err);
-        dg.capturing = false;
-        cudaGraph_t gr = nullptr;
-        ce = cudaStreamEndCapture(d.st, &gr);
-        if (!ok || ce != cudaSuccess || gr == nullptr) {
-            if (gr != nullptr) cudaGraphDestroy(gr);
-            (void) cudaGetLastError();
-            ++dg.fails;
-            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d capture failed (%s%s%s): the step as launches\n", d.id,
-                         cudaGetErrorString(ce), ok ? "" : "; ", ok ? "" : err.c_str());
-            err.clear();
+        bool ok = run_dev_body(di, p0, T, wp, err);
+        if (ok && dg.capturing) ok = seg_flush(di, false, true, err);
+        else if (!ok && dg.capturing) {   // (the body failed while capturing: as before for the first segment)
+            std::string e2 = err;
+            (void) seg_flush(di, false, false, e2);
+            if (!dg.restart) return false;
+        }
+        if (!ok && dg.restart) {
+            dg.capturing = false;
+            dg.restart = false;
             d.ar_seq = ar_seq0;
             d.head_seq = head_seq0;
             dg.idle_defer.clear();
+            err.clear();
             return run_dev_body(di, p0, T, wp, err);
         }
+        if (!ok) return false;
         if (gt) {
-            dg.t_body_us += us_since(t0);
+            dg.t_body_us += us_since(t0) - dg.seg_host_us;
             cs.add_to(dg.t_ucpu_us, dg.t_kcpu_us);
-            t0 = std::chrono::steady_clock::now();
-        }
-        size_t nn = 0;
-        cudaGraphGetNodes(gr, nullptr, &nn);
-        if (gt) dg.t_nodes += (double) nn;
-        cudaGraphExec_t& ex = dg.ex[nn];
-        bool fresh = ex == nullptr;
-        if (!fresh) {
-            cudaGraphExecUpdateResultInfo info{};
-            if (cudaGraphExecUpdate(ex, gr, &info) != cudaSuccess) {
-                (void) cudaGetLastError();
-                cudaGraphExecDestroy(ex);
-                ex = nullptr;
-                fresh = true;
-            } else ++dg.updates;
-        }
-        if (gt && !fresh) dg.t_upd_us += us_since(t0);
-        if (fresh) {
-            ce = cudaGraphInstantiate(&ex, gr, 0);
-            if (ce != cudaSuccess) {
-                cudaGraphDestroy(gr);
-                ex = nullptr;
-                ++dg.fails;
-                std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d instantiate: %s: the step as launches\n", d.id,
-                             cudaGetErrorString(ce));
-                (void) cudaGetLastError();
-                d.ar_seq = ar_seq0;
-                d.head_seq = head_seq0;
-                dg.idle_defer.clear();
-                return run_dev_body(di, p0, T, wp, err);
-            }
-            ++dg.builds;
-            if (gt) {
-                dg.t_inst_us += us_since(t0);
-                ++dg.t_inst_n;
-            }
-        }
-        cudaGraphDestroy(gr);
-        if (gt) {
-            gtime_begin(dg, d.st);
-            t0 = std::chrono::steady_clock::now();
-        }
-        ce = cudaGraphLaunch(ex, d.st);
-        if (ce != cudaSuccess) {
-            err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " launch: " + cudaGetErrorString(ce);
-            return false;
-        }
-        win_submit(d.st);   // (the peers spin on its flags: on Windows the graph must not sit in the queue)
-        if (gt) {
-            dg.t_launch_us += us_since(t0);
             gtime_end(dg, d.st, d.id, true);
         }
-        for (unsigned w : dg.idle_defer) idle_win[(size_t) di].store(w, std::memory_order_release);
         if ((++dg.launches & 255) == 0)
-            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d %lld steps as graphs, %lld updated in place, %lld built, %zu shapes, %lld fell back\n",
-                         d.id, dg.launches, dg.updates, dg.builds, dg.ex.size(), dg.fails);
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d %lld steps as graphs (%d segments), %lld updated in place, %lld built, %zu shapes, %lld fell back%s\n",
+                         d.id, dg.launches, dg.seg, dg.updates, dg.builds, dg.ex.size(), dg.fails, dg.chunk_off ? ", chunking off" : "");
         return true;
     }
     bool run_dev_body(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
@@ -23025,6 +23127,7 @@ struct Model::Impl {
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
                 if (!idle_mark(di, wp.win, s, err)) return false;
             }
+            if (il + 1 < g.nl && !graph_cut(di, err)) return false;
         }
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
