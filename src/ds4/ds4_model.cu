@@ -2408,7 +2408,10 @@ struct Model::Impl {
             e = pool.back();
             pool.pop_back();
         }
-        ce = cudaEventRecord(e, d.st);
+        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+        (void) cudaStreamIsCapturing(d.st, &cst);
+        ce = cst == cudaStreamCaptureStatusActive ? cudaEventRecordWithFlags(e, d.st, cudaEventRecordExternal)
+                                                  : cudaEventRecord(e, d.st);   // (DS4_PROF_GRAPH: a node in the step's graph)
         if (ce != cudaSuccess) {
             std::fprintf(stderr, "ds4: profiling disabled: cudaEventRecord on CUDA%d: %s\n", d.id,
                          cudaGetErrorString(ce));
@@ -2494,6 +2497,25 @@ struct Model::Impl {
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
+                    // (stages 6 and 7 - the attention's input side and its core - printed here every 256 steps)
+                    static double sub[2][8] = {};
+                    static long long sub_n = 0;
+                    for (int dv = 0; dv < 2; ++dv)
+                        for (int i = 0; i < 8; ++i) sub[dv][i] += dev_ms[dv][i];
+                    if (++sub_n % 256 == 0) {
+                        for (int dv = 0; dv < 2; ++dv) {
+                            const double k = 256.0;
+                            double tot = 0;
+                            for (int i = 0; i < 8; ++i) tot += sub[dv][i] / k;
+                            std::fprintf(stderr,
+                                         "ds4: DS4_PROF GPU%d per step %.2f ms: between layers %.2f, attention in (engram, mix, "
+                                         "projections, q) %.2f, attention core %.2f, attention out (projections, all-reduce, "
+                                         "post) %.2f, routing + shared %.2f, gate/up %.2f, CPU lane %.2f, down + post %.2f; %d rows\n",
+                                         dv, tot, sub[dv][0] / k, sub[dv][6] / k, sub[dv][7] / k, sub[dv][1] / k, sub[dv][2] / k,
+                                         sub[dv][3] / k, sub[dv][4] / k, sub[dv][5] / k, prof_T);
+                            for (int i = 0; i < 8; ++i) sub[dv][i] = 0;
+                        }
+                    }
                 }
             }
             for (const auto& dv : done)   // (the collected marks' events alone go back: the kept ones are still
@@ -22991,7 +23013,8 @@ struct Model::Impl {
         return seg_flush(di, true, true, err);
     }
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
-        if (!graph_on() || wp.nrow == 0 || prof_window || prof_chunk || dump_l != nullptr) {
+        static const bool prof_graph = ds4_env("DS4_PROF_GRAPH") != nullptr;   // (DS4_PROF's marks inside the graphs)
+        if (!graph_on() || wp.nrow == 0 || (prof_window && !prof_graph) || prof_chunk || dump_l != nullptr) {
             if (!graph_time_on() || wp.nrow == 0 || dgraph.empty()) return run_dev_body(di, p0, T, wp, err);
             Dev& td = devs[(size_t) di];
             ds4_set_device(td.id);
@@ -23782,6 +23805,7 @@ struct Model::Impl {
                     finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
                 }
         }
+        prof_mark(d, 6);   // (DS4_PROF: the attention's input side above, its core below)
         if (wp.nrow == 0) {
             if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
@@ -23797,6 +23821,7 @@ struct Model::Impl {
             }
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
+        prof_mark(d, 7);   // (DS4_PROF: the attention's core above; its output projections and all-reduce: stage 1)
         if (NHL > 0) {
             x3::MvJob j[16];
             const int per = HQ / OG;
