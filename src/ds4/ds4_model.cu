@@ -72,6 +72,17 @@
 #include <deque>
 #include <atomic>
 #include <chrono>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <ctime>
+#endif
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -22674,12 +22685,17 @@ struct Model::Impl {
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
         std::vector<std::string> errs(devs.size());
+        const auto t_fwd0 = std::chrono::steady_clock::now();
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
                 if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
         for (auto& w : workers) w->wait();
+        if (graph_time_on()) {
+            const double us = us_since(t_fwd0);
+            for (DevGraph& dg : dgraph) dg.t_fwd_us += us;
+        }
         for (const std::string& e : errs)
             if (!e.empty()) {
                 err = e;
@@ -22716,7 +22732,87 @@ struct Model::Impl {
         bool capturing = false;
         std::vector<unsigned> idle_defer;   // (idle_win's stores: after the graph's launch, which records idle_ev)
         long long launches = 0, updates = 0, builds = 0, fails = 0;
+        // DS4_GRAPH_TIME=1: per-step host and GPU times, averaged over 256 steps
+        cudaEvent_t t_ev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+        int t_cur = 0;
+        bool t_pending[2] = {false, false};
+        long long t_n = 0, t_gpu_n = 0, t_inst_n = 0;
+        double t_body_us = 0, t_upd_us = 0, t_inst_us = 0, t_launch_us = 0, t_gpu_ms = 0, t_fwd_us = 0;
+        double t_ucpu_us = 0, t_kcpu_us = 0, t_nodes = 0;
     };
+    // this thread's user and kernel CPU time in us (Windows: GetThreadTimes, ~15.6 ms ticks, unbiased over 256 steps)
+    static void thread_cpu_us(double& user, double& kern) {
+#ifdef _WIN32
+        FILETIME c{}, e{}, k{}, u{};
+        GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+        const auto ticks = [](const FILETIME& f) { return ((unsigned long long) f.dwHighDateTime << 32) | f.dwLowDateTime; };
+        user = (double) ticks(u) / 10.0;
+        kern = (double) ticks(k) / 10.0;
+#else
+        timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        user = (double) ts.tv_sec * 1e6 + (double) ts.tv_nsec / 1e3;
+        kern = 0;
+#endif
+    }
+    struct CpuSpan {
+        double u0 = 0, k0 = 0;
+        CpuSpan() { thread_cpu_us(u0, k0); }
+        void add_to(double& user, double& kern) const {
+            double u1 = 0, k1 = 0;
+            thread_cpu_us(u1, k1);
+            user += u1 - u0;
+            kern += k1 - k0;
+        }
+    };
+    static bool graph_time_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_GRAPH_TIME");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static double us_since(std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
+    // the previous step's GPU span, if its end event is done; then this step's start event
+    void gtime_begin(DevGraph& dg, cudaStream_t s) {
+        for (int k = 0; k < 2; ++k)
+            if (dg.t_pending[k] && cudaEventQuery(dg.t_ev[k][1]) == cudaSuccess) {
+                float ms = 0;
+                if (cudaEventElapsedTime(&ms, dg.t_ev[k][0], dg.t_ev[k][1]) == cudaSuccess) {
+                    dg.t_gpu_ms += ms;
+                    ++dg.t_gpu_n;
+                }
+                dg.t_pending[k] = false;
+            }
+        (void) cudaGetLastError();
+        dg.t_cur = dg.t_pending[0] ? 1 : 0;
+        if (dg.t_pending[dg.t_cur]) return;
+        for (int j = 0; j < 2; ++j)
+            if (dg.t_ev[dg.t_cur][j] == nullptr) cudaEventCreate(&dg.t_ev[dg.t_cur][j]);
+        cudaEventRecord(dg.t_ev[dg.t_cur][0], s);
+    }
+    void gtime_end(DevGraph& dg, cudaStream_t s, int dev_id, bool graph) {
+        if (!dg.t_pending[dg.t_cur] && dg.t_ev[dg.t_cur][1] != nullptr) {
+            cudaEventRecord(dg.t_ev[dg.t_cur][1], s);
+            dg.t_pending[dg.t_cur] = true;
+        }
+        if ((++dg.t_n & 255) == 0) {
+            const double n = 256.0;
+            std::fprintf(stderr,
+                         "ds4: DS4_GRAPH_TIME: CUDA%d %s per step: host body %.0f us, update %.0f us, launch %.0f us, "
+                         "instantiate %.0f us x%lld, gpu %.2f ms (%lld), forward_par wall %.2f ms; body cpu user %.0f us "
+                         "kernel %.0f us, %.0f nodes\n",
+                         dev_id, graph ? "graph" : "launches", dg.t_body_us / n, dg.t_upd_us / n, dg.t_launch_us / n,
+                         dg.t_inst_n ? dg.t_inst_us / (double) dg.t_inst_n : 0.0, dg.t_inst_n,
+                         dg.t_gpu_n ? dg.t_gpu_ms / (double) dg.t_gpu_n : 0.0, dg.t_gpu_n, dg.t_fwd_us / n / 1000.0,
+                         dg.t_ucpu_us / n, dg.t_kcpu_us / n, dg.t_nodes / n);
+            dg.t_body_us = dg.t_upd_us = dg.t_inst_us = dg.t_launch_us = dg.t_gpu_ms = dg.t_fwd_us = 0;
+            dg.t_ucpu_us = dg.t_kcpu_us = dg.t_nodes = 0;
+            dg.t_gpu_n = dg.t_inst_n = 0;
+        }
+    }
     std::vector<DevGraph> dgraph;
     bool graph_on() const {
         static const bool on = [] {
@@ -22737,8 +22833,21 @@ struct Model::Impl {
         return true;
     }
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
-        if (!graph_on() || wp.nrow == 0 || prof_window || prof_chunk || dump_l != nullptr)
-            return run_dev_body(di, p0, T, wp, err);
+        if (!graph_on() || wp.nrow == 0 || prof_window || prof_chunk || dump_l != nullptr) {
+            if (!graph_time_on() || wp.nrow == 0 || dgraph.empty()) return run_dev_body(di, p0, T, wp, err);
+            Dev& td = devs[(size_t) di];
+            cudaSetDevice(td.id);
+            DevGraph& tg = dgraph[(size_t) di];
+            gtime_begin(tg, td.st);
+            const CpuSpan cs;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = run_dev_body(di, p0, T, wp, err);
+            tg.t_body_us += us_since(t0);
+            cs.add_to(tg.t_ucpu_us, tg.t_kcpu_us);
+            gtime_end(tg, td.st, td.id, false);
+            return ok;
+        }
+        const bool gt = graph_time_on();
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         DevGraph& dg = dgraph[(size_t) di];
@@ -22746,6 +22855,8 @@ struct Model::Impl {
         dg.idle_defer.clear();
         const auto ar_seq0 = d.ar_seq;   // (a failed capture: the step again as launches, with the same sequence numbers)
         const auto head_seq0 = d.head_seq;
+        const CpuSpan cs;
+        auto t0 = std::chrono::steady_clock::now();
         cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
         if (ce != cudaSuccess) {
             ++dg.fails;
@@ -22769,8 +22880,14 @@ struct Model::Impl {
             dg.idle_defer.clear();
             return run_dev_body(di, p0, T, wp, err);
         }
+        if (gt) {
+            dg.t_body_us += us_since(t0);
+            cs.add_to(dg.t_ucpu_us, dg.t_kcpu_us);
+            t0 = std::chrono::steady_clock::now();
+        }
         size_t nn = 0;
         cudaGraphGetNodes(gr, nullptr, &nn);
+        if (gt) dg.t_nodes += (double) nn;
         cudaGraphExec_t& ex = dg.ex[nn];
         bool fresh = ex == nullptr;
         if (!fresh) {
@@ -22782,6 +22899,7 @@ struct Model::Impl {
                 fresh = true;
             } else ++dg.updates;
         }
+        if (gt && !fresh) dg.t_upd_us += us_since(t0);
         if (fresh) {
             ce = cudaGraphInstantiate(&ex, gr, 0);
             if (ce != cudaSuccess) {
@@ -22797,14 +22915,26 @@ struct Model::Impl {
                 return run_dev_body(di, p0, T, wp, err);
             }
             ++dg.builds;
+            if (gt) {
+                dg.t_inst_us += us_since(t0);
+                ++dg.t_inst_n;
+            }
         }
         cudaGraphDestroy(gr);
+        if (gt) {
+            gtime_begin(dg, d.st);
+            t0 = std::chrono::steady_clock::now();
+        }
         ce = cudaGraphLaunch(ex, d.st);
         if (ce != cudaSuccess) {
             err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " launch: " + cudaGetErrorString(ce);
             return false;
         }
         win_submit(d.st);   // (the peers spin on its flags: on Windows the graph must not sit in the queue)
+        if (gt) {
+            dg.t_launch_us += us_since(t0);
+            gtime_end(dg, d.st, d.id, true);
+        }
         for (unsigned w : dg.idle_defer) idle_win[(size_t) di].store(w, std::memory_order_release);
         if ((++dg.launches & 255) == 0)
             std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d %lld steps as graphs, %lld updated in place, %lld built, %zu shapes, %lld fell back\n",
