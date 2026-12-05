@@ -36,6 +36,8 @@ import time
 HISTORY = 60
 IDLE_S = 3.0      # the sampler's pause while no request runs and nothing has read the numbers lately (else 1 s)
 WATCH_S = 15.0    # "lately": how long after a GET /metrics (or a request) the sampler keeps its once-a-second pace
+BUSY_S = max(0.25, float(os.environ.get("MAYA_TELEMETRY_S") or 1.0))   # the pace while a request runs or the numbers
+#   are read: MAYA_TELEMETRY_S=10 samples NVML every 10 s (each reading wakes the driver of every card, PCIe throughput included)
 
 
 # ------------------------------------------------------------------------------------------------ NVML (the server)
@@ -1522,9 +1524,9 @@ class Telemetry:
         """The seconds to the next reading."""
         quiet = self.busy is not None and time.monotonic() - self.watched_at > WATCH_S
         try:
-            return IDLE_S if quiet and not self.busy() else 1.0
+            return max(IDLE_S, BUSY_S) if quiet and not self.busy() else BUSY_S
         except Exception:  # noqa: BLE001 - not known: the usual pace
-            return 1.0
+            return BUSY_S
 
     def _loop(self):
         last = time.monotonic()

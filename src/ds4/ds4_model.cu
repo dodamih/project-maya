@@ -2747,6 +2747,9 @@ struct Model::Impl {
     // the other members reaching it by peer access (the drivers' P2P: the host-mapped rows were a round trip through RAM),
     // zeroed.  Falls back to host-mapped memory where a pair cannot reach each other and where a member's BAR1 is small
     size_t bar1_bytes(int id) const {
+        // (MAYA_DS4_BAR1_GB: the BAR1 size given by hand, where no sysfs table says it - Windows; nvidia-smi -q shows it
+        //  under "BAR1 Memory Usage")
+        if (const char* v = ds4_env("DS4_BAR1_GB")) return (size_t) (std::atof(v) * (double) (1ull << 30));
         char bus[64] = {};
         if (cudaDeviceGetPCIBusId(bus, (int) sizeof(bus), id) != cudaSuccess) return 0;
         std::string b = bus;
@@ -2800,8 +2803,12 @@ struct Model::Impl {
         }
         if (!reach && std::getenv("DS4_AR_P2P_LOG") != nullptr) {   // (once a group: its first buffer)
             std::string m;
-            for (int k : G.mem) m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
-                                     std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB";
+            for (int k : G.mem) {
+                int can = -1;
+                if (devs[(size_t) k].id != home) cudaDeviceCanAccessPeer(&can, devs[(size_t) k].id, home);
+                m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
+                     std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB (peer access " + std::to_string(can) + ")";
+            }
             std::fprintf(stderr, "ds4: DS4_AR_P2P: the group%s stays host-mapped (BAR1 under 1 GiB, no peer access, or AMD)\n", m.c_str());
         }
         if (!reach) return hmap(p, n, err);
@@ -7535,7 +7542,11 @@ struct Model::Impl {
     // the drafter's seeding read h_taps on every block device: a stream about to write the taps waits for each
     bool wait_seed(cudaStream_t s, std::string& err) {
         for (Dev& e : devs)
-            if (e.ev_seed != nullptr) CK(cudaStreamWaitEvent(s, e.ev_seed, 0));
+            if (e.ev_seed != nullptr) {   // (recorded outside a DS4_GRAPH capture: waited on as an external event there)
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                CK(cudaStreamIsCapturing(s, &cs));
+                CK(cudaStreamWaitEvent(s, e.ev_seed, cs == cudaStreamCaptureStatusActive ? cudaEventWaitExternal : 0));
+            }
         return true;
     }
     // MAYA_DS4_DRAFT_DEV=m, or m0,m1,.. a block (or DS4_DRAFT_DEV): the member of the
@@ -8624,20 +8635,30 @@ struct Model::Impl {
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
-                    bool ok = stage != nullptr && stage2 != nullptr && read_mx(l, e, stage);
-                    if (jobs[i].help)
-                        ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
-                             cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
+                    std::string why;
+                    bool ok = stage != nullptr && stage2 != nullptr;
+                    if (!ok) why = "pinned staging (cudaHostAlloc of " + std::to_string(maxb) + " bytes): " +
+                                   cudaGetErrorString(cudaGetLastError());
+                    if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
+                    if (ok && jobs[i].help) {
+                        const cudaError_t ce = cudaSetDevice(helper_id) == cudaSuccess
+                            ? cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) : cudaGetLastError();
+                        if (!(ok = ce == cudaSuccess)) why = std::string("the copy to the helper GPU: ") + cudaGetErrorString(ce);
+                    }
                     for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
-                                        unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                        const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
+                                                          unit(x), cudaMemcpyHostToDevice);
+                        if (!(ok = ce == cudaSuccess))
+                            why = "the copy to CUDA" + std::to_string(devs[(size_t) x.dev].id) + " (slot " +
+                                  std::to_string(l.slot[(size_t) e]) + ", " + std::to_string(unit(x)) + " bytes): " +
+                                  cudaGetErrorString(ce);
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
-                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed: " + why;
                         failed.store(true);
                         break;
                     }
@@ -22637,6 +22658,7 @@ struct Model::Impl {
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
     bool forward_par(int64_t p0, int T, std::string& err) {
+        if (dgraph.size() != devs.size()) dgraph.assign(devs.size(), DevGraph{});
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
         std::vector<std::string> errs(devs.size());
@@ -22671,7 +22693,113 @@ struct Model::Impl {
         return x;
     }
 
+    // MAYA_DS4_GRAPH=1 (--parallel's multi steps): a device's whole part of a step - its layers' launches, its
+    // hand-offs, the head - recorded by stream capture on its stream and sent as one graph (the executable graph kept
+    // and updated in place while the step's launches keep their shape, made again where they do not), instead of
+    // ~2,500 launches a step each paying the driver's submit (WDDM: ~9 us each).  The same kernels with the same
+    // arguments in the same order, so the same answers.  Not while DS4_PROF marks a step or DS4_DUMP_L dumps a layer
+    struct DevGraph {
+        std::map<size_t, cudaGraphExec_t> ex;   // (by the graph's node count: a step's shape - the conversations, rows,
+                                                //  copies - repeats, and an exec of another shape cannot be updated)
+        bool capturing = false;
+        std::vector<unsigned> idle_defer;   // (idle_win's stores: after the graph's launch, which records idle_ev)
+        long long launches = 0, updates = 0, builds = 0, fails = 0;
+    };
+    std::vector<DevGraph> dgraph;
+    bool graph_on() const {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_GRAPH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool idle_mark(int di, unsigned win, cudaStream_t s, std::string& err) {
+        DevGraph* dg = dgraph.empty() ? nullptr : &dgraph[(size_t) di];
+        if (dg != nullptr && dg->capturing) {
+            CK(cudaEventRecordWithFlags(idle_ev[(size_t) di], s, cudaEventRecordExternal));
+            dg->idle_defer.push_back(win);
+            return true;
+        }
+        CK(cudaEventRecord(idle_ev[(size_t) di], s));
+        idle_win[(size_t) di].store(win, std::memory_order_release);
+        return true;
+    }
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        if (!graph_on() || wp.nrow == 0 || prof_window || prof_chunk || dump_l != nullptr)
+            return run_dev_body(di, p0, T, wp, err);
+        Dev& d = devs[(size_t) di];
+        cudaSetDevice(d.id);
+        DevGraph& dg = dgraph[(size_t) di];
+        if (dg.fails >= 3) return run_dev_body(di, p0, T, wp, err);   // (capture keeps failing: launches as before)
+        dg.idle_defer.clear();
+        const auto ar_seq0 = d.ar_seq;   // (a failed capture: the step again as launches, with the same sequence numbers)
+        const auto head_seq0 = d.head_seq;
+        cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            ++dg.fails;
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d begin capture: %s\n", d.id, cudaGetErrorString(ce));
+            return run_dev_body(di, p0, T, wp, err);
+        }
+        dg.capturing = true;
+        const bool ok = run_dev_body(di, p0, T, wp, err);
+        dg.capturing = false;
+        cudaGraph_t gr = nullptr;
+        ce = cudaStreamEndCapture(d.st, &gr);
+        if (!ok || ce != cudaSuccess || gr == nullptr) {
+            if (gr != nullptr) cudaGraphDestroy(gr);
+            (void) cudaGetLastError();
+            ++dg.fails;
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d capture failed (%s%s%s): the step as launches\n", d.id,
+                         cudaGetErrorString(ce), ok ? "" : "; ", ok ? "" : err.c_str());
+            err.clear();
+            d.ar_seq = ar_seq0;
+            d.head_seq = head_seq0;
+            dg.idle_defer.clear();
+            return run_dev_body(di, p0, T, wp, err);
+        }
+        size_t nn = 0;
+        cudaGraphGetNodes(gr, nullptr, &nn);
+        cudaGraphExec_t& ex = dg.ex[nn];
+        bool fresh = ex == nullptr;
+        if (!fresh) {
+            cudaGraphExecUpdateResultInfo info{};
+            if (cudaGraphExecUpdate(ex, gr, &info) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaGraphExecDestroy(ex);
+                ex = nullptr;
+                fresh = true;
+            } else ++dg.updates;
+        }
+        if (fresh) {
+            ce = cudaGraphInstantiate(&ex, gr, 0);
+            if (ce != cudaSuccess) {
+                cudaGraphDestroy(gr);
+                ex = nullptr;
+                ++dg.fails;
+                std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d instantiate: %s: the step as launches\n", d.id,
+                             cudaGetErrorString(ce));
+                (void) cudaGetLastError();
+                d.ar_seq = ar_seq0;
+                d.head_seq = head_seq0;
+                dg.idle_defer.clear();
+                return run_dev_body(di, p0, T, wp, err);
+            }
+            ++dg.builds;
+        }
+        cudaGraphDestroy(gr);
+        ce = cudaGraphLaunch(ex, d.st);
+        if (ce != cudaSuccess) {
+            err = std::string("DS4_GRAPH: CUDA") + std::to_string(d.id) + " launch: " + cudaGetErrorString(ce);
+            return false;
+        }
+        win_submit(d.st);   // (the peers spin on its flags: on Windows the graph must not sit in the queue)
+        for (unsigned w : dg.idle_defer) idle_win[(size_t) di].store(w, std::memory_order_release);
+        if ((++dg.launches & 255) == 0)
+            std::fprintf(stderr, "ds4: DS4_GRAPH: CUDA%d %lld steps as graphs, %lld updated in place, %lld built, %zu shapes, %lld fell back\n",
+                         d.id, dg.launches, dg.updates, dg.builds, dg.ex.size(), dg.fails);
+        return true;
+    }
+    bool run_dev_body(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -22738,14 +22866,12 @@ struct Model::Impl {
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
-                CK(cudaEventRecord(idle_ev[(size_t) di], s));
-                idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+                if (!idle_mark(di, wp.win, s, err)) return false;
             }
         }
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
-            CK(cudaEventRecord(idle_ev[(size_t) di], s));
-            idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+            if (!idle_mark(di, wp.win, s, err)) return false;
         }
         return true;
     }

@@ -138,6 +138,47 @@ static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) {
 #endif
 }
 
+// MAYA_GLM_FREE_NVML=1 (Windows CUDA): raise cudaMemGetInfo's free figure to NVML's when NVML's is larger.  Under
+// WDDM, with the whole latent cache resident, a later card's cudaMemGetInfo has counted about twice its real use plus
+// ~18 GB (64.2 GB in use against nvidia-smi's 22.8 GB on the second of 2x RTX PRO 6000), and the expert pool sized
+// from it lost ~25 GB to the RAM tier and the SSD.  Off by default; the figure only ever grows.
+static void glm_free_nvml(int device, size_t& free_b, const char* where) {
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    const char* on = getenv("MAYA_GLM_FREE_NVML");
+    if (on == nullptr || std::atoi(on) == 0) return;
+    struct NvmlMem { unsigned long long total, free, used; };
+    using InitF = int (*)();
+    using ByBusF = int (*)(const char*, void**);
+    using MemF = int (*)(void*, NvmlMem*);
+    static HMODULE lib = LoadLibraryA("nvml.dll");
+    static InitF init = lib ? (InitF) GetProcAddress(lib, "nvmlInit_v2") : nullptr;
+    static ByBusF by_bus = lib ? (ByBusF) GetProcAddress(lib, "nvmlDeviceGetHandleByPciBusId_v2") : nullptr;
+    static MemF mem = lib ? (MemF) GetProcAddress(lib, "nvmlDeviceGetMemoryInfo") : nullptr;
+    static const bool ready = init != nullptr && by_bus != nullptr && mem != nullptr && init() == 0;
+    if (!ready) {
+        std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_FREE_NVML: NVML not available, cudaMemGetInfo kept (%s)\n",
+                     device, where);
+        return;
+    }
+    char bus[32] = {};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, device) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    void* h = nullptr;
+    NvmlMem m{};
+    if (by_bus(bus, &h) != 0 || mem(h, &m) != 0) return;
+    std::fprintf(stderr, "glm fast: CUDA%d free VRAM (%s): cudaMemGetInfo %.2f GB, NVML %.2f GB%s\n", device, where,
+                 (double) free_b / 1073741824.0, (double) m.free / 1073741824.0,
+                 m.free > free_b ? " - NVML's taken (MAYA_GLM_FREE_NVML)" : "");
+    if (m.free > free_b) free_b = (size_t) m.free;
+#else
+    (void) device;
+    (void) free_b;
+    (void) where;
+#endif
+}
+
 #if defined(MAYA_USE_HIP) && defined(_WIN32)
 // A Windows APU's room for more pinned buffers (maya/platform/gpu_shared.hpp): its shared GPU memory, less what all
 // its users hold of it now (the desktop's, this process's pinned buffers, its device memory past the carve-out), less
@@ -1419,6 +1460,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+        glm_free_nvml(dev_, free_b, "before the expert pool");
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
             const size_t scr_b = (size_t) scr_slots * sstride;
@@ -8496,6 +8538,7 @@ int Glm5Model::late_check_part(bool loaded) {
         (void) cudaGetLastError();
         return 0;
     }
+    glm_free_nvml(dev_, fr, "the late check");
     const size_t res = pool_b_.reserve > 0 ? pool_b_.reserve : late_res_;   // (the reserve the pool was carved with)
     if (loaded)
         std::fprintf(stderr, "glm fast: CUDA%d: %zu MiB of VRAM free with everything loaded (the reserve %zu MiB%s)\n",
@@ -8627,6 +8670,7 @@ void Glm5Model::pool_check(size_t floor_b, size_t slot_b, size_t all_b) {
 #endif
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    glm_free_nvml(dev_, free_b, "the pool check");
     int zero_reads = 0;
     for (int attempt = 0; attempt < 6; ++attempt) {
         const PoolBudget b = part_budget(free_b, total_b, floor_b, slot_b);

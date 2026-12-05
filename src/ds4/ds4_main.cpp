@@ -2501,6 +2501,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
         const auto round_turn = [&] {
+            {   // DS4_PROF with --parallel: the GPU's time by stage over the rounds of the last 30 s, one line each
+                static const bool prof_par = std::getenv("DS4_PROF") != nullptr;
+                static maya::ds4::Stats prof_s0 = m.stats();
+                static auto prof_t0 = std::chrono::steady_clock::now();
+                if (prof_par && std::chrono::steady_clock::now() - prof_t0 > std::chrono::seconds(30)) {
+                    const maya::ds4::Stats ps = m.stats();
+                    prof_line(prof_s0, ps);
+                    prof_s0 = ps;
+                    prof_t0 = std::chrono::steady_clock::now();
+                }
+            }
             std::vector<Act*> need;
             const long long n0 = busy_n;
             const bool several = acts.size() > 1;
@@ -2676,6 +2687,40 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
+                }
+                // MAYA_DS4_DRAFT_SHARE (on; 0: off): the window's rows past one a conversation go to the ones that
+                // draft, not an even share of all; and where more want to draft than one drafter pass holds, the ones
+                // that fit draft this round, taking turns round by round, the rest a token each - instead of none of
+                // them drafting (with 4 or more answers running, DSpark's block of 5 left every round without drafts)
+                static const bool draft_share = [] {
+                    const char* v = ds4_env("DS4_DRAFT_SHARE");
+                    return v == nullptr || std::strcmp(v, "0") != 0;
+                }();
+                if (draft_share && dc == nullptr && !dsv.empty()) {
+                    static size_t share_turn = 0;
+                    const int nc = (int) dsv.size(), spare = m.verify_max() - nn;
+                    std::vector<int> sv2, ys2, ix2;
+                    for (int j = 0; j < nc; ++j) {
+                        const int c = (int) ((share_turn + (size_t) j) % (size_t) nc);
+                        sv2.push_back(dsv[(size_t) c]);
+                        ys2.push_back(dys[(size_t) c]);
+                        ix2.push_back(dix[(size_t) c]);
+                    }
+                    int k = std::min(nc, std::max(0, spare));
+                    while (k > 1 && !m.can_draft_multi(sv2.data(), k)) --k;
+                    for (int j = k; j < nc; ++j) tried[(size_t) ix2[(size_t) j]] = 0;
+                    sv2.resize((size_t) k);
+                    ys2.resize((size_t) k);
+                    ix2.resize((size_t) k);
+                    for (int j = 0; j < k; ++j) {
+                        const int i = ix2[(size_t) j];
+                        const int extra = spare / k + (j < spare % k ? 1 : 0);
+                        rooms[(size_t) i] = std::max(1, std::min(room_all[(size_t) i], 1 + extra));
+                    }
+                    share_turn += (size_t) std::max(1, k);
+                    dsv.swap(sv2);
+                    dys.swap(ys2);
+                    dix.swap(ix2);
                 }
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
