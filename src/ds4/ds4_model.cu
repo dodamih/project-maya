@@ -23212,6 +23212,53 @@ struct Model::Impl {
     // attn_core's compressed part for T queries from position p0 of one conversation (A), rows r0 .. of the window's
     // buffers: the compressor, the indexer and its top k, the new compressed rows - each query's selected count to
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
+    // DS4_SEL_HOIST (default on; 0 = off): a multi step's index queries and weights for all its rows in one
+    // projection each, before the runs' selections, instead of one per run (the same weights read once, not once a
+    // conversation).  DS4_SEL_HOIST=2 also makes each run's own and reports the largest difference (a check: syncs,
+    // run without graphs).
+    static int sel_hoist_mode() {
+        static const int m = [] {
+            const char* v = ds4_env("DS4_SEL_HOIST");
+            return v != nullptr ? std::atoi(v) : 1;
+        }();
+        return m;
+    }
+    static inline thread_local bool sel_hoisted = false;   // (each device's worker thread its own)
+    const bool sel_check = sel_hoist_mode() == 2;
+    float* sel_chk[2][16] = {};
+    long long sel_chk_n = 0;
+    double sel_chk_max[2] = {0.0, 0.0};
+    float* sel_chk_buf(Dev& d, int which) {
+        float*& b = sel_chk[which][d.id & 15];
+        if (b == nullptr) {
+            const size_t n = which == 0 ? (size_t) kWin * g.ix_heads * g.ix_hd : (size_t) kWin * 64;
+            if (cudaMalloc(&b, n * 4) != cudaSuccess) b = nullptr;
+        }
+        return b;
+    }
+    void sel_compare(Dev& d, int il, const float* hq, const float* hw, const float* oq, const float* ow, int T) {
+        if (cudaStreamSynchronize(d.st) != cudaSuccess) return;
+        const size_t nq = (size_t) T * g.ix_heads * g.ix_hd, nw = (size_t) T * 64;
+        std::vector<float> a(nq), b(nq), aw(nw), bw(nw);
+        cudaMemcpy(a.data(), hq, nq * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), oq, nq * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(aw.data(), hw, nw * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(bw.data(), ow, nw * 4, cudaMemcpyDeviceToHost);
+        double mq = 0.0, mw = 0.0, sq = 0.0;
+        for (size_t i = 0; i < nq; ++i) {
+            mq = std::max(mq, (double) std::fabs(a[i] - b[i]));
+            sq = std::max(sq, (double) std::fabs(b[i]));
+        }
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < g.ix_heads; ++h)
+                mw = std::max(mw, (double) std::fabs(aw[(size_t) t * 64 + h] - bw[(size_t) t * 64 + h]));
+        sel_chk_max[0] = std::max(sel_chk_max[0], mq);
+        sel_chk_max[1] = std::max(sel_chk_max[1], mw);
+        if (++sel_chk_n % 2000 == 1)
+            std::fprintf(stderr, "DS4_SEL_HOIST check %lld (layer %d, %d rows): max |dq| %.3g (|q| up to %.3g), "
+                                 "max |dw| %.3g; worst so far %.3g / %.3g\n",
+                         sel_chk_n, il, T, mq, sq, mw, sel_chk_max[0], sel_chk_max[1]);
+    }
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv) {
         cudaStream_t s = d.st;
@@ -23312,17 +23359,27 @@ struct Model::Impl {
                         return false;
                 }
                 if (clen_max > 0) {
-                    if (!mv(d, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
-                    Finish fi;
-                    fi.rd = g.rd;
-                    fi.pos = (int) p0;
-                    fi.vpp = g.ix_heads;
-                    fi.freqs = freqs;
-                    fi.quant = 3;
-                    finish(d.iq, T * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
-                    // (iw rows are 64 apart)
-                    gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
-                                  1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
+                    // (sel_hoisted: attn_multi made every row's index queries and weights at once, this run's at r0;
+                    //  else this run's own, at the buffers' start)
+                    float* iqp = sel_hoisted ? d.iq + (size_t) r0 * g.ix_heads * g.ix_hd : d.iq;
+                    float* iwp = sel_hoisted ? d.iw + (size_t) r0 * 64 : d.iw;
+                    if (!sel_hoisted || sel_check) {
+                        float* oq = sel_hoisted ? sel_chk_buf(d, 0) : d.iq;
+                        float* ow = sel_hoisted ? sel_chk_buf(d, 1) : d.iw;
+                        if (!mv(d, {job(l.i_wq_b, qr, oq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
+                            return false;
+                        Finish fi;
+                        fi.rd = g.rd;
+                        fi.pos = (int) p0;
+                        fi.vpp = g.ix_heads;
+                        fi.freqs = freqs;
+                        fi.quant = 3;
+                        finish(oq, T * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
+                        // (iw rows are 64 apart)
+                        gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
+                                      1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), ow, 64, s);
+                        if (sel_hoisted) sel_compare(d, l.il, iqp, iwp, oq, ow, T);
+                    }
                     const long long ss = (long long) o.max_context + 64;
                     bool restrict_ = false;
                     for (int t = 0; t < T; ++t)
@@ -23335,10 +23392,10 @@ struct Model::Impl {
                             cl.k[t] = wp.cand[l.il][r0 + t];
                             nmax = std::max(nmax, wp.cand[l.il][r0 + t] * g.cand_blk);
                         }
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
+                        index_score(iqp, iwp, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         if (index_check)
-                            index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
+                            index_check_rows(d, l.il, iqp, iwp, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
                         Rows tr;
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
@@ -23347,10 +23404,10 @@ struct Model::Impl {
                         topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s,
                              &d.tks);
                     } else {
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
+                        index_score(iqp, iwp, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
                                     lim, d.scores, ss, s);
                         if (index_check)
-                            index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
+                            index_check_rows(d, l.il, iqp, iwp, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
                         if (l.cand_src) {
                             Rows cr;
                             for (int t = 0; t < T; ++t) {
@@ -23539,12 +23596,35 @@ struct Model::Impl {
             ar.nwin[t] = mp.nwin[t];
             ar.nsel[t] = l.mtp ? mp.run[mp.row_run[t]].n : 0;
         }
+        sel_hoisted = false;
+        if (sel_hoist_mode() != 0 && l.ratio > 0 && l.ix_src && mp.nrun > 1) {
+            if (!mv(d, {job(l.i_wq_b, d.qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
+            Finish fi;
+            fi.rd = g.rd;
+            fi.vpp = g.ix_heads;
+            fi.freqs = freqs;
+            fi.quant = 3;
+            FinishRows fp;
+            for (int k = 0; k < mp.nrun; ++k)
+                for (int i = 0; i < mp.run[k].n; ++i) fp.pos[mp.run[k].r0 + i] = (int) (mp.run[k].p0 + i);
+            if (!finish_rows(d.iq, T * g.ix_heads, g.ix_hd, g.ix_hd, fi, fp, s)) {
+                err = "DS4_SEL_HOIST: the index queries' finish refused";
+                return false;
+            }
+            gemv_f16_rows(l.i_wproj, d.x, (size_t) g.dim, g.ix_heads, g.dim, T,
+                          1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
+            sel_hoisted = true;
+        }
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             const void* c = nullptr;
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c)) return false;
+            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c)) {
+                sel_hoisted = false;
+                return false;
+            }
             for (int i = 0; i < u.n; ++i) ck.ckv[u.r0 + i] = c;
         }
+        sel_hoisted = false;
         if (NHL == 0) return true;
         const float scale = 1.0f / std::sqrt((float) HD);
         if (l.mtp) {   // (each block's rows after its ring's in d.mext, as its queries' selection: one launch)
