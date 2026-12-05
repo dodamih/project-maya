@@ -45,6 +45,7 @@
 // cmake/build_id.cmake writes them at every build
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
+void ds4_sampler_serve(bool on);   // (ds4_model.cu: DS4_SAMPLE's serve-thread sampling)
 #endif
 #ifndef MAYA_BUILD_ID
 #define MAYA_BUILD_ID "unknown"
@@ -2653,6 +2654,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     next_tok(a);
                 }
             } else if (need.size() > 1) {   // several: a round of each through the model together
+                const struct SampleServe {
+                    SampleServe() { ds4_sampler_serve(true); }
+                    ~SampleServe() { ds4_sampler_serve(false); }
+                } sample_serve;
                 // each one's drafts (DSpark, a conversation at a time: its own drafter rings) while their confidence
                 // holds, its share of a window at most; then every one's token and drafts through the model at once
                 // (step_multi_spec) and each its verdict (verify_multi).  No drafts this round: a token of each.

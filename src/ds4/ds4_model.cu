@@ -80,6 +80,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
+#include "ds4_sampler.inc"
 #else
 #include <ctime>
 #endif
@@ -22942,6 +22944,9 @@ struct Model::Impl {
         return true;
     }
     bool run_dev_body(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+#ifdef _WIN32
+        const ds4_sampler::Active sampled;
+#endif
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
