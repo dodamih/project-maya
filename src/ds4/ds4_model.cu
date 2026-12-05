@@ -24595,7 +24595,36 @@ struct Model::Impl {
     // lens[i]) at its next positions, its rows after the runs before it.  A run of one is step_multi's row; with
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here
+    // DS4_GRAPH_TIME=1: the serve thread's side of a multi step, averaged over 256 steps
+    struct SrvTime {
+        double pre = 0, fwd = 0, egf = 0, gap = 0, sync = 0, post = 0, verify = 0, interval = 0, sync_end = 0;
+        long long n = 0, ni = 0, nv = 0;
+        double last = 0;
+    } srv;
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        if (!graph_time_on()) return step_runs_body(sv, toks, lens, n, spec, err);
+        const double t0 = now_ms();
+        if (srv.last > 0 && t0 - srv.last < 1000) {
+            srv.interval += t0 - srv.last;
+            ++srv.ni;
+        }
+        srv.last = t0;
+        srv.sync_end = 0;
+        const bool ok = step_runs_body(sv, toks, lens, n, spec, err);
+        if (srv.sync_end > 0) srv.post += now_ms() - srv.sync_end;
+        if (++srv.n % 256 == 0) {
+            const double k = 256.0;
+            std::fprintf(stderr,
+                         "ds4: DS4_GRAPH_TIME: serve per step: prepare %.2f ms, forward_par %.2f, engram finish %.2f, "
+                         "to sync %.2f, sync wait %.2f, after %.2f, verdicts %.2f (%lld), step interval %.2f ms\n",
+                         srv.pre / k, srv.fwd / k, srv.egf / k, srv.gap / k, srv.sync / k, srv.post / k,
+                         srv.nv ? srv.verify / (double) srv.nv * ((double) srv.nv / k) : 0.0, srv.nv,
+                         srv.ni ? srv.interval / (double) srv.ni : 0.0);
+            srv = SrvTime{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, srv.last};
+        }
+        return ok;
+    }
+    bool step_runs_body(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -24684,6 +24713,7 @@ struct Model::Impl {
         const double tl = now_ms();
         spec_win = spec;
         ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        const double t_fwd_end = now_ms();
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;
@@ -24691,12 +24721,21 @@ struct Model::Impl {
             if (b->live) eg_finish(*b);
         st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
         eg_stats();
+        const double t_egf_end = now_ms();
         if (ok) {
             Dev& d = devs[(size_t) head_dev];
             ds4_set_device(d.id);
             const double th = now_ms();
             const cudaError_t se = cudaStreamSynchronize(d.st);
             st.head_ms += now_ms() - th;
+            if (graph_time_on()) {
+                srv.sync_end = now_ms();
+                srv.pre += tl - te;
+                srv.fwd += t_fwd_end - tl;
+                srv.egf += t_egf_end - t_fwd_end;
+                srv.gap += th - t_egf_end;
+                srv.sync += srv.sync_end - th;
+            }
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
                 wp.nrow = 0;
@@ -24734,6 +24773,15 @@ struct Model::Impl {
     // rows from the backups at its rows, its compressors from its snapshot and its kept rows) and its drafter rings
     // seeded with the kept rows' taps.  drafts: run i's tokens after y (its rows - 1 of them)
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
+                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+        if (!graph_time_on()) return verify_multi_body(i, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
+        const double t0 = now_ms();
+        const bool ok = verify_multi_body(i, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
+        srv.verify += now_ms() - t0;
+        ++srv.nv;
+        return ok;
+    }
+    bool verify_multi_body(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
         if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
             err = "verify_multi: no verify window " + std::to_string(i);
