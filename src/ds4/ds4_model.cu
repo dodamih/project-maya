@@ -18488,12 +18488,24 @@ struct Model::Impl {
         return d_pen;
     }
 
+    // a 4-byte pinned landing slot per thread for token reads: a pageable destination costs ~290 us per copy+sync
+    // under MCDM (~10 us pinned)
+    static int* tok_pinned() {
+        thread_local int* p = nullptr;
+        if (p == nullptr && cudaHostAlloc((void**) &p, 64, cudaHostAllocPortable) != cudaSuccess) {
+            std::fprintf(stderr, "ds4 sample: pinned token slot: %s\n", cudaGetErrorString(cudaGetLastError()));
+            p = nullptr;
+        }
+        return p;
+    }
     // the token sample_tokens left in d.tok; -1 on a CUDA error, printed here (the callers reject a -1)
     int tok_back(Dev& d) {
-        int t = -1;
-        cudaError_t e = cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
+        int* p = tok_pinned();
+        if (p == nullptr) return -1;
+        *p = -1;
+        cudaError_t e = cudaMemcpyAsync(p, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
         if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
-        if (e == cudaSuccess) return t;
+        if (e == cudaSuccess) return *p;
         std::fprintf(stderr, "ds4 sample: %s\n", cudaGetErrorString(e));
         return -1;
     }
@@ -24538,8 +24550,14 @@ struct Model::Impl {
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
                 maya::kernels::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
-                CK(cudaMemcpyAsync(&next, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st));
+                int* tp = tok_pinned();
+                if (tp == nullptr) {
+                    err = "ds4 sample: pinned token slot failed";
+                    return false;
+                }
+                CK(cudaMemcpyAsync(tp, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
+                next = *tp;
             }
         }
         if (lp_k >= 0) {   // (each kept token's row - the drafts', then next's - before the run is undone)
